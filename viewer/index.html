@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Review runs</title>
+<style>
+  :root { --bg:#faf9f6; --panel:#fff; --text:#1f1e1c; --muted:#6b6862; --line:#e6e2da; --accent:#c96442; --user:#f1ede5; --tool:#f6f4ef; --err:#b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1d1c1a; --panel:#262522; --text:#ece9e2; --muted:#9a968d; --line:#3a3833; --accent:#e08a66; --user:#2f2d29; --tool:#2a2926; --err:#f28b82; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display:flex; height:100vh; }
+  aside { width:300px; border-right:1px solid var(--line); overflow:auto; background:var(--panel); flex-shrink:0; }
+  aside h1 { font-size:13px; margin:0; padding:14px 16px; border-bottom:1px solid var(--line); color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .run { padding:10px 16px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .run:hover, .run.active { background:var(--user); }
+  .run .t { font-weight:600; font-size:13px; }
+  .run .m { color:var(--muted); font-size:12px; }
+  main { flex:1; overflow:auto; padding:24px; }
+  .wrap { max-width:860px; margin:0 auto; }
+  .meta { color:var(--muted); font-size:12px; margin-bottom:16px; }
+  .msg { margin:12px 0; padding:12px 14px; border-radius:10px; background:var(--panel); border:1px solid var(--line); white-space:pre-wrap; word-wrap:break-word; }
+  .msg.user { background:var(--user); }
+  .role { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:4px; }
+  details { margin:8px 0; background:var(--tool); border:1px solid var(--line); border-radius:8px; }
+  summary { cursor:pointer; padding:8px 12px; font-family:ui-monospace, Menlo, monospace; font-size:12px; color:var(--accent); }
+  details pre { margin:0; padding:10px 12px; border-top:1px solid var(--line); font:12px/1.45 ui-monospace, Menlo, monospace; white-space:pre-wrap; word-wrap:break-word; max-height:420px; overflow:auto; }
+  .err summary { color:var(--err); }
+  .empty { color:var(--muted); margin-top:40vh; text-align:center; }
+  @media (max-width:700px) { body { flex-direction:column; } aside { width:100%; height:35vh; } }
+  .md h1,.md h2,.md h3 { font-size:15px; margin:12px 0 6px; } .md p { margin:6px 0; } .md ul,.md ol { margin:6px 0; padding-left:22px; }
+  .md code { font:12px ui-monospace, Menlo, monospace; background:var(--tool); padding:1px 4px; border-radius:4px; }
+  .md pre code { display:block; padding:8px; overflow:auto; } .md table { border-collapse:collapse; } .md td,.md th { border:1px solid var(--line); padding:4px 8px; }
+  .msg.md { white-space:normal; } .title { font-size:18px; font-weight:600; margin-bottom:4px; }
+  .stats { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 14px; } .stat { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font-size:12px; color:var(--muted); }
+  .stat b { display:block; font-size:14px; color:var(--text); } .run .c { float:right; color:var(--muted); font-size:12px; } #total { padding:8px 16px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--line); }
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+</head>
+<body>
+<aside><h1>Review runs</h1><div id="total"></div><div id="runs"></div></aside>
+<main><div class="wrap" id="view"><div class="empty">Pick a run on the left.</div></div></main>
+<script>
+const $ = s => document.querySelector(s);
+const md = s => (window.marked && window.DOMPurify) ? DOMPurify.sanitize(marked.parse(String(s ?? ""))) : esc(s);
+const fmtN = n => n >= 1e6 ? (n/1e6).toFixed(1)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"k" : String(n ?? 0);
+const usageOf = r => { const u = r.usage || {}; return { inp: u.input_tokens||0, cw: u.cache_creation_input_tokens||0, cr: u.cache_read_input_tokens||0, out: u.output_tokens||0, think: (u.output_tokens_details||{}).thinking_tokens||0, cost: r.total_cost_usd||0, model: Object.keys(r.modelUsage||{}).join(", ") }; };
+let grand = { cost: 0, tok: 0, runs: 0 };
+const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+async function listDir(path) {
+  const html = await (await fetch(path)).text();
+  return [...new DOMParser().parseFromString(html, "text/html").querySelectorAll("a")]
+    .map(a => a.getAttribute("href")).filter(h => h && !h.startsWith("?") && !h.startsWith("/") && h !== "../");
+}
+async function loadRuns() {
+  const runs = (await listDir("../runs/")).filter(h => h.endsWith("/")).sort().reverse();
+  $("#runs").innerHTML = runs.map(r => {
+    const name = decodeURIComponent(r.replace(/\/$/, ""));
+    const m = name.match(/^(\d{8})-(\d{6})-(.*)$/);
+    const when = m ? `${m[1].slice(0,4)}-${m[1].slice(4,6)}-${m[1].slice(6)} ${m[2].slice(0,2)}:${m[2].slice(2,4)}` : "";
+    const repo = (m ? m[3] : name).replace(/__/g, "/");
+    return `<div class="run" data-r="${r}"><div class="t">${esc(repo)}</div><div class="m">${when}</div></div>`;
+  }).join("") || `<div class="run"><div class="m">No runs yet.</div></div>`;
+  document.querySelectorAll(".run[data-r]").forEach(el => {
+    el.onclick = () => openRun(el);
+    fetch("../runs/" + el.dataset.r + "result.json").then(r => r.ok ? r.json() : null).then(res => {
+      if (!res) return; const u = usageOf(res); const tok = u.inp + u.cw + u.cr + u.out;
+      el.querySelector(".m").insertAdjacentHTML("beforeend", `<span class="c">$${u.cost.toFixed(2)} · ${fmtN(tok)} tok</span>`);
+      grand.cost += u.cost; grand.tok += tok; grand.runs += 1;
+      $("#total").textContent = `${grand.runs} runs · $${grand.cost.toFixed(2)} · ${fmtN(grand.tok)} tokens`;
+    }).catch(() => {});
+    fetch("../runs/" + el.dataset.r + "meta.json").then(r => r.ok ? r.json() : null).then(m => {
+      if (!m || !m.repo) return;
+      const repo = m.repo.replace(/^[^/]+\//, "");
+      const ref = m.ref && !m.ref.startsWith("review copy") ? m.ref : "";
+      const tag = m.pr ? `#${m.pr}` : ref;
+      const dirty = m.uncommitted_files ? ` · ${m.uncommitted_files} uncommitted` : "";
+      el.querySelector(".t").textContent = repo + (tag ? " " + tag : "");
+      if (ref || dirty) el.querySelector(".m").insertAdjacentHTML("afterbegin", `<div>${esc((m.pr && ref ? ref : "") + dirty)}</div>`);
+    }).catch(() => {});
+  });
+  const first = document.querySelector(".run[data-r]"); if (first && !location.hash) openRun(first);
+}
+function blocks(content) {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return Array.isArray(content) ? content : [];
+}
+function renderBlock(b, results) {
+  if (b.type === "text" && b.text?.trim()) return `<div class="md">${md(b.text)}</div>`;
+  if (b.type === "thinking") return "";
+  if (b.type === "tool_use") {
+    const r = results[b.id];
+    const out = r ? blocks(r.content).map(x => x.text ?? "").join("\n") : "(no result)";
+    const label = b.name === "Bash" ? `$ ${b.input?.command ?? ""}` : `${b.name} ${JSON.stringify(b.input ?? {})}`;
+    return `<details class="${r?.is_error ? "err" : ""}"><summary>${esc(label.slice(0, 160))}</summary><pre>${esc(out)}</pre></details>`;
+  }
+  return "";
+}
+async function openRun(el, refresh) {
+  document.querySelectorAll(".run").forEach(x => x.classList.remove("active")); el.classList.add("active");
+  const base = "../runs/" + el.dataset.r;
+  const v = $("#view"); if (!refresh) { v.innerHTML = "Loading…"; document.querySelector("main").scrollTop = 0; }
+  let result = {}; try { result = await (await fetch(base + "result.json")).json(); } catch {}
+  let meta = {}; try { const r = await fetch(base + "meta.json"); if (r.ok) meta = await r.json(); } catch {}
+  let prompt = ""; try { prompt = await (await fetch(base + "prompt.txt")).text(); } catch {}
+  let lines = [];
+  try {
+    const projDir = (await listDir(base + "transcripts/")).find(h => h.endsWith("/"));
+    const files = projDir ? (await listDir(base + "transcripts/" + projDir)).filter(h => h.endsWith(".jsonl")) : [];
+    for (const f of files) lines.push(...(await (await fetch(base + "transcripts/" + projDir + f)).text()).split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean));
+  } catch {}
+  const results = {};
+  lines.forEach(e => blocks(e.message?.content).forEach(b => { if (b.type === "tool_result") results[b.tool_use_id] = b; }));
+  const cost = result.total_cost_usd != null ? `$${result.total_cost_usd.toFixed(2)}` : "";
+  const title = meta.repo ? `${meta.repo}${meta.pr ? ` #${meta.pr}` : ""} · ${meta.ref}${meta.uncommitted_files ? ` (+${meta.uncommitted_files} uncommitted)` : ""}` : decodeURIComponent(el.dataset.r.replace(/\/$/, "").replace(/^\d{8}-\d{6}-/, "")).replace(/__/g, "/");
+  const u = usageOf(result);
+  const stats = result.usage ? `<div class="stats">${[["Cost", "$"+u.cost.toFixed(4)], ["Model", u.model||"-"], ["Input", fmtN(u.inp)], ["Cache write", fmtN(u.cw)], ["Cache read", fmtN(u.cr)], ["Output", fmtN(u.out) + (u.think ? ` (${fmtN(u.think)} thinking)` : "")], ["Total tokens", fmtN(u.inp+u.cw+u.cr+u.out)]].map(([k,v]) => `<div class="stat">${esc(k)}<b>${esc(v)}</b></div>`).join("")}</div>` : "";
+  const prUrl = meta.repo && meta.pr ? `https://github.com/${meta.repo}/pull/${meta.pr}` : "";
+  let html = `<div class="title">${prUrl ? `<a href="${prUrl}" target="_blank" style="color:inherit">${esc(title)}</a>` : esc(title)}</div>${stats}<div class="meta">${[result.num_turns && `${result.num_turns} turns`, result.duration_ms && `${Math.round(result.duration_ms/1000)}s`, cost, result.session_id].filter(Boolean).map(esc).join(" · ")}</div>`;
+  if (prompt) html += `<div class="msg user"><div class="role">Prompt</div>${esc(prompt)}</div>`;
+  for (const e of lines) {
+    if (e.type !== "assistant") continue;
+    const inner = blocks(e.message?.content).map(b => renderBlock(b, results)).join("");
+    if (inner) html += `<div class="msg"><div class="role">Reviewer</div>${inner}</div>`;
+  }
+  if (result.result) html += `<div class="msg md" style="border-color:var(--accent)"><div class="role">Final review</div>${md(result.result)}</div>`;
+  v.innerHTML = html;
+  liveRun = result.result || result.is_error === false ? null : el;
+}
+loadRuns();
+let liveRun = null;
+setInterval(() => {
+  const a = document.querySelector(".run.active");
+  if (!a || a !== liveRun) return;
+  const main = document.querySelector("main"), top = main.scrollTop, atBottom = main.scrollTop + main.clientHeight >= main.scrollHeight - 40;
+  const open = [...document.querySelectorAll("#view details")].map((d, i) => d.open ? i : -1).filter(i => i >= 0);
+  openRun(a, true).then(() => {
+    document.querySelectorAll("#view details").forEach((d, i) => { if (open.includes(i)) d.open = true; });
+    main.scrollTop = atBottom ? main.scrollHeight : top;
+  });
+}, 5000);
+</script>
+</body>
+</html>
